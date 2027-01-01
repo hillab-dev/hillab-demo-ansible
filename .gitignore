@@ -1,0 +1,10 @@
+.DS_Store
+# Yours: they describe your machines and hold your secrets
+/inventory.yml
+/group_vars/
+/files/authorized_keys
+# Built images hold a password hash and your Wi-Fi key
+/images/
+*.img
+*.img.xz
+vault-password

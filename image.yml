@@ -1,0 +1,105 @@
+# Prepare the OS image for a new machine: Armbian's image, checked against Armbian's signature, with
+# the machine's name, the admin user and your SSH key in it. It's built on `image_builder` in a
+# container without privileges, and lands in images/ here. Write it to a card, and boot.
+#
+#   ansible-playbook image.yml --ask-vault-pass
+#
+# The image holds the hash of the admin user's password and the Wi-Fi key. Don't share it.
+- name: Prepare OS images
+  hosts: os
+  gather_facts: false
+  serial: 1
+  vars:
+    builder: "{{ groups['image_builder'][0] }}"
+    dir: "lab-image/{{ inventory_hostname }}"
+  tasks:
+    - name: Create the working directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: ["lab-image", "{{ dir }}", "{{ dir }}/add"]
+      delegate_to: "{{ builder }}"
+
+    - name: Download the image
+      ansible.builtin.get_url:
+        url: "{{ os_image_url }}"
+        dest: "{{ dir }}/in.img.xz"
+        checksum: "sha256:{{ os_image_sha256 }}"
+        mode: "0600"
+        timeout: 60
+      delegate_to: "{{ builder }}"
+
+    - name: Download its signature
+      ansible.builtin.get_url:
+        url: "{{ os_image_url }}.asc"
+        dest: "{{ dir }}/in.img.xz.asc"
+        mode: "0600"
+      delegate_to: "{{ builder }}"
+
+    - name: Copy the files that go into the image
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ dir }}/add/"
+        mode: "0600"
+      loop:
+        - files/image/armbian-signing-key.asc
+        - files/image/lab-firstboot.service
+        - files/image/run.sh
+        - files/authorized_keys
+        - files/10-lab.conf
+        - files/10-lab-wifi.link
+        - files/20-lab-wifi.network
+      register: added_files
+      delegate_to: "{{ builder }}"
+
+    - name: Write the machine's own files
+      ansible.builtin.copy:
+        content: "{{ item.content }}\n"
+        dest: "{{ dir }}/add/{{ item.name }}"
+        mode: "0600"
+      loop:
+        - { name: hostname, content: "{{ inventory_hostname }}" }
+        - { name: user, content: "{{ ansible_user }}" }
+        - { name: password-hash, content: "{{ vault_admin_password_hash }}" }
+        # without Wi-Fi settings this is an empty line, and the image only uses Ethernet
+        - name: wifi.conf
+          content: "{{ lookup('template', 'templates/wpa_supplicant.conf.j2') if vault_wifi is defined else '' }}"
+      no_log: true
+      register: added_values
+      delegate_to: "{{ builder }}"
+
+    - name: Copy the build files
+      ansible.builtin.copy:
+        src: "files/image/{{ item }}"
+        dest: "{{ dir }}/{{ item }}"
+        mode: "0600"
+      loop: [Dockerfile, build.sh]
+      register: build_files
+      delegate_to: "{{ builder }}"
+
+    - name: See if there is a finished image
+      ansible.builtin.stat:
+        path: "{{ dir }}/out.img.xz"
+      register: built
+      delegate_to: "{{ builder }}"
+
+    - name: Build the image
+      ansible.builtin.shell: |
+        set -e
+        rm -f out.img.xz
+        docker build -q -t lab-image-tools - < Dockerfile
+        docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+          -u "$(id -u):$(id -g)" -v "$PWD:/w" lab-image-tools bash /w/build.sh
+      args:
+        chdir: "{{ dir }}"
+      when: not built.stat.exists or added_files is changed or added_values is changed or build_files is changed
+      changed_when: true
+      delegate_to: "{{ builder }}"
+
+    - name: Fetch it
+      ansible.builtin.fetch:
+        src: "{{ dir }}/out.img.xz"
+        dest: "{{ playbook_dir }}/images/{{ inventory_hostname }}.img.xz"
+        flat: true
+      delegate_to: "{{ builder }}"

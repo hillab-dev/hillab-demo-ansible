@@ -1,0 +1,214 @@
+# Manage the operating system of the machines in `os`: packages and security updates, name and time,
+# SSH, the firewall and Tailscale. HIL Lab itself comes after this, with bench.yml.
+#
+#   ansible-playbook os.yml --ask-vault-pass                              # over Tailscale
+#   ansible-playbook os.yml --ask-vault-pass -e ansible_host=192.168.x.y  # the first time
+#
+# To join Tailscale it prints a link to approve, unless vault_tailscale_auth_key is set.
+# It may reboot the machine. Once a machine serves stations, update it with maintain.yml.
+- name: Manage the operating system
+  hosts: os
+  become: true
+  vars:
+    tags_flag: "{{ '--advertise-tags=' ~ tailscale_tags if tailscale_tags | default('') else '' }}"
+  tasks:
+    - name: Check that this is Debian
+      ansible.builtin.assert:
+        that: ansible_facts['distribution'] == 'Debian'
+        quiet: true
+
+    - name: Set the host name
+      ansible.builtin.hostname:
+        name: "{{ inventory_hostname }}"
+
+    - name: Put the host name in /etc/hosts
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.1\s'
+        line: "127.0.1.1   {{ inventory_hostname }}"
+
+    - name: Set the time zone
+      ansible.builtin.file:
+        src: "/usr/share/zoneinfo/{{ os_timezone }}"
+        dest: /etc/localtime
+        state: link
+        force: true
+
+    - name: Install packages
+      ansible.builtin.apt:
+        name: [ca-certificates, curl, git, nftables, unattended-upgrades, systemd-timesyncd]
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Keep the time right
+      ansible.builtin.systemd_service:
+        name: systemd-timesyncd
+        enabled: true
+        state: started
+
+    - name: Install security updates every day, without reboots
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+        mode: "0644"
+
+    - name: Allow only SSH keys, and no root login
+      ansible.builtin.copy:
+        src: files/10-lab.conf
+        dest: /etc/ssh/sshd_config.d/10-lab.conf
+        mode: "0644"
+        validate: /usr/sbin/sshd -t -f %s
+      notify: Reload SSH
+
+    - name: Set the admin user's SSH keys
+      ansible.builtin.copy:
+        src: files/authorized_keys
+        dest: "/home/{{ ansible_user }}/.ssh/authorized_keys"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: "0600"
+
+    - name: Write the Wi-Fi interface's settings
+      ansible.builtin.copy:
+        src: "files/{{ item }}"
+        dest: "/etc/systemd/network/{{ item }}"
+        mode: "0644"
+      loop: [10-lab-wifi.link, 20-lab-wifi.network]
+      when: vault_wifi is defined
+      notify: Reload the network settings
+
+    - name: Write the Wi-Fi network and its key
+      ansible.builtin.template:
+        src: templates/wpa_supplicant.conf.j2
+        dest: /etc/wpa_supplicant/wpa_supplicant-wlan0.conf
+        mode: "0600"
+      no_log: true
+      when: vault_wifi is defined
+      notify: Reconnect Wi-Fi
+
+    - name: Connect Wi-Fi at boot
+      ansible.builtin.systemd_service:
+        name: wpa_supplicant@wlan0
+        enabled: true
+      when: vault_wifi is defined
+
+    - name: Write the firewall rules
+      ansible.builtin.template:
+        src: templates/nftables.conf.j2
+        dest: /etc/nftables.conf
+        mode: "0755"
+        validate: /usr/sbin/nft -c -f %s
+      register: firewall
+
+    - name: Load the firewall rules at boot
+      ansible.builtin.systemd_service:
+        name: nftables
+        enabled: true
+
+    # Not by restarting the service: stopping it flushes every rule, Tailscale's included.
+    - name: Load the firewall rules now
+      ansible.builtin.command: /usr/sbin/nft -f /etc/nftables.conf
+      when: firewall is changed
+      changed_when: true
+
+    - name: Add Tailscale's package key
+      ansible.builtin.get_url:
+        url: "https://pkgs.tailscale.com/stable/debian/{{ ansible_facts['distribution_release'] }}.noarmor.gpg"
+        dest: /usr/share/keyrings/tailscale-archive-keyring.gpg
+        mode: "0644"
+
+    - name: Add Tailscale's packages
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/tailscale.list
+        content: |
+          deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian {{ ansible_facts['distribution_release'] }} main
+        mode: "0644"
+      register: tailscale_list
+
+    - name: Install Tailscale
+      ansible.builtin.apt:
+        name: tailscale
+        update_cache: "{{ tailscale_list is changed }}"
+
+    - name: Start Tailscale
+      ansible.builtin.systemd_service:
+        name: tailscaled
+        enabled: true
+        state: started
+
+    - name: See if the machine is on the tailnet
+      ansible.builtin.command: tailscale status --json
+      register: ts
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Join the tailnet
+      when: (ts.stdout | default('{}', true) | from_json).BackendState | default('') != 'Running'
+      block:
+        - name: Join with the auth key
+          ansible.builtin.command:
+            cmd: >-
+              tailscale up --hostname={{ inventory_hostname }} {{ tags_flag }}
+              --auth-key=file:/dev/stdin --timeout=60s
+            stdin: "{{ vault_tailscale_auth_key }}"
+            stdin_add_newline: false
+          no_log: true
+          when: vault_tailscale_auth_key is defined
+
+        - name: Ask to join
+          ansible.builtin.command: >-
+            systemd-run --collect --unit=lab-tailscale-up tailscale up
+            --hostname={{ inventory_hostname }} {{ tags_flag }} --timeout=15m
+          when: vault_tailscale_auth_key is not defined
+
+        - name: Get the link
+          ansible.builtin.command: tailscale status --json
+          register: ts_link
+          until: (ts_link.stdout | from_json).AuthURL | default('') != ''
+          retries: 15
+          delay: 2
+          changed_when: false
+          when: vault_tailscale_auth_key is not defined
+
+        - name: Open this link and approve the machine
+          ansible.builtin.debug:
+            msg: "{{ (ts_link.stdout | from_json).AuthURL }}"
+          when: vault_tailscale_auth_key is not defined
+
+        - name: Wait until it's on the tailnet
+          ansible.builtin.command: tailscale status --json
+          register: ts_up
+          until: (ts_up.stdout | from_json).BackendState == 'Running'
+          retries: 84
+          delay: 10
+          changed_when: false
+
+    - name: Update the system's packages
+      ansible.builtin.apt:
+        upgrade: dist
+
+    - name: See if it needs a reboot
+      ansible.builtin.stat:
+        path: /run/reboot-required
+      register: reboot_needed
+
+    - name: Reboot
+      ansible.builtin.reboot:
+      when: reboot_needed.stat.exists
+  handlers:
+    - name: Reload the network settings
+      ansible.builtin.command: networkctl reload
+      changed_when: true
+
+    - name: Reconnect Wi-Fi
+      ansible.builtin.systemd_service:
+        name: wpa_supplicant@wlan0
+        state: restarted
+
+    - name: Reload SSH
+      ansible.builtin.systemd_service:
+        name: ssh
+        state: reloaded

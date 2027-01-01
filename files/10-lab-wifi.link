@@ -1,0 +1,6 @@
+# Written by Ansible (hillab-demo-ansible). Keep the name that the Wi-Fi settings use.
+[Match]
+OriginalName=wlan0
+
+[Link]
+Name=wlan0

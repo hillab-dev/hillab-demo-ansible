@@ -1,0 +1,16 @@
+# One station: an ESP32-S3-DevKitC on a USB port of the Orange Pi.
+lab: opi-bench
+
+stations:
+  # esptool and the console share the UART; dtr/rts low keep the auto-reset circuit quiet.
+  # No power control: this needs no hub that switches.
+  - id: esp32s3-a
+    labels: { board: esp32s3_devkitc }
+    # hillab-demo's esp-idf app, built for esp32s3 with ESP-IDF v6.1.1 and merged into one file
+    canary: { image: canaries/esp32s3_devkitc.bin, expect: "demo> ", timeout: 20s }
+    devices:
+      - role: dut
+        target: esp32s3_devkitc/esp32s3/procpu
+        # Put your board's port in both lines: ls /dev/serial/by-id/ on the Orange Pi
+        flash: { driver: esptool, port: /dev/serial/by-id/CHANGE-ME, chip: esp32s3 }
+        console: { driver: serial, port: /dev/serial/by-id/CHANGE-ME, baud: 115200, dtr: false, rts: false }

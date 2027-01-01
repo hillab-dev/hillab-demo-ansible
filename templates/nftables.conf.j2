@@ -1,0 +1,17 @@
+#!/usr/sbin/nft -f
+# Written by Ansible (hillab-demo-ansible). Only this table: Tailscale keeps its own rules beside it, so
+# there is no "flush ruleset" here.
+table inet lab
+delete table inet lab
+table inet lab {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		ct state established,related accept
+		ct state invalid drop
+		iif lo accept
+		meta l4proto { icmp, ipv6-icmp } accept
+		udp dport 546 ip6 saddr fe80::/10 accept	# DHCPv6 answers
+		tcp dport 22 accept
+		udp dport 41641 accept				# direct Tailscale connections
+	}
+}

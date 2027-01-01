@@ -1,0 +1,13 @@
+[Unit]
+Description=Create the admin user on the first boot
+ConditionPathExists=/etc/lab-firstboot
+After=local-fs.target
+Before=ssh.service getty.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash /etc/lab-firstboot/run.sh
+
+[Install]
+WantedBy=multi-user.target

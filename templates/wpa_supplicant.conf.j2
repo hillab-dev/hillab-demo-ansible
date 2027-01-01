@@ -1,0 +1,11 @@
+# Written by Ansible (hillab-demo-ansible).
+# WPA2 only: psk is the key made from the password, and WPA3 would need the password itself.
+ctrl_interface=/run/wpa_supplicant
+country={{ os_wifi_country }}
+network={
+	# the network's name, in hex
+	ssid={{ vault_wifi.ssid_hex }}
+	key_mgmt=WPA-PSK WPA-PSK-SHA256
+	ieee80211w=1
+	psk={{ vault_wifi.psk }}
+}
